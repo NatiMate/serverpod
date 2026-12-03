@@ -67,6 +67,23 @@ class ServerpodTaskScheduler {
     _handleQueue();
   }
 
+  /// How many more tasks can be added before the concurrency limit is
+  /// reached, counting both running and queued tasks. Returns `null` if
+  /// there is no concurrency limit.
+  ///
+  /// Used to claim only as many future calls as can start right away, so a
+  /// claimed call does not wait in the queue.
+  int? get availableSlots {
+    final concurrencyLimit = _concurrencyLimit;
+
+    if (concurrencyLimit == null) {
+      return null;
+    }
+
+    final used = _runningTaskCallbacks + _queue.length;
+    return used >= concurrencyLimit ? 0 : concurrencyLimit - used;
+  }
+
   /// This method checks whether the number of currently running tasks has
   /// reached the specified concurrency limit.
   bool isConcurrentLimitReached() {

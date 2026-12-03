@@ -59,8 +59,20 @@ class FutureCallManager {
   /// yet because there were no registered future calls at the time.
   bool _hasPendingStart = false;
 
-  /// Collection of active claim heartbeat timers.
-  final List<Timer> _heartbeatTimers = [];
+  /// The claims this instance holds, keyed by claim id, with the id of the
+  /// future call each one belongs to.
+  ///
+  /// A claim is held from the moment it is inserted until its future call has
+  /// finished, or until a heartbeat finds that another instance took it over.
+  final Map<int, int> _heldClaims = {};
+
+  /// Sends one heartbeat for all [_heldClaims]. Only runs while a claim is
+  /// held.
+  Timer? _heartbeatTimer;
+
+  /// Whether a heartbeat update is in flight, so a slow update is not
+  /// overlapped by the next one.
+  bool _isUpdatingHeartbeats = false;
 
   /// Creates a new [FutureCallManager]. Typically, this is instantiated
   /// internally by the [Serverpod].
@@ -94,10 +106,11 @@ class FutureCallManager {
     );
 
     _scanner = FutureCallScanner(
-      internalSession: _internalSession,
       scanInterval: _config.scanInterval,
-      shouldSkipScan: _scheduler.isConcurrentLimitReached,
-      dispatchEntries: _dispatchEntries,
+      shouldSkipScan: () => _scheduler.availableSlots == 0,
+      claimAndDispatchDueEntries: () => _claimAndDispatchDueEntries(
+        limit: _scheduler.availableSlots,
+      ),
       diagnosticsService: _diagnosticsService,
     );
   }
@@ -154,7 +167,21 @@ class FutureCallManager {
 
     log.info('Processing future calls.');
 
-    await _scanner.scanFutureCallEntries();
+    // A single run has to execute every due call, so it claims all of them
+    // and lets the scheduler queue what exceeds the concurrency limit. The
+    // queued claims are kept alive by the heartbeat.
+    try {
+      await _claimAndDispatchDueEntries(limit: null);
+    } catch (error, stackTrace) {
+      const message =
+          'Internal server error. Failed to claim future calls in future call manager.';
+      _diagnosticsService.submitFrameworkException(
+        error,
+        stackTrace,
+        message: message,
+      );
+      log.error(message, error: error, stackTrace: stackTrace);
+    }
 
     await _scheduler.drain();
   }
@@ -229,61 +256,244 @@ class FutureCallManager {
     await _scanner.stop();
     await _scheduler.drain();
     if (unregisterAll) _futureCalls.clear();
-    _heartbeatTimers.forEach(_cancelHeartbeatTimer);
+    _heldClaims.clear();
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
   }
 
-  /// Internal method to dispatch a list of [FutureCallEntry] objects to
-  /// the task scheduler for execution.
-  void _dispatchEntries(List<FutureCallEntry> entries) {
-    final callbacks = entries.map<TaskCallback?>((entry) {
-      final futureCall = _futureCalls[entry.name];
+  /// Claims up to [limit] due future calls (all of them if [limit] is
+  /// `null`) and dispatches the claimed ones to the task scheduler.
+  ///
+  /// Calls that already have a live claim are never touched, so a scan costs
+  /// the same few statements no matter how many calls are running. A call
+  /// whose claim went stale (its instance crashed or hangs) is claimed again
+  /// after its stale claim has been deleted. No transaction is needed: the
+  /// unique index on [FutureCallClaimEntry.futureCallId] decides which
+  /// instance wins a call, and the loser's insert is skipped.
+  Future<void> _claimAndDispatchDueEntries({required int? limit}) async {
+    if (limit == 0) return;
 
-      if (futureCall == null) {
-        _logSession.log(
-          'Attempted to run a FutureCall that was not registered. This is likely due '
-          'to changing a FutureCall method after it was scheduled, leading to an '
-          'entry that no longer has a matching method. Entry: $entry',
-          level: LogLevel.error,
-        );
-        return null;
-      }
+    final registeredNames = _futureCalls.keys.toSet();
+    if (registeredNames.isEmpty) return;
 
-      return () => _runFutureCall(
-        futureCallEntry: entry,
-        futureCall: futureCall,
+    final session = _internalSession;
+    final now = DateTime.now().toUtc();
+
+    // Release the claims of instances that stopped sending heartbeats, so
+    // their calls are picked up below.
+    await FutureCallClaimEntry.db.deleteWhere(
+      session,
+      where: (t) => t.lastHeartbeatTime < _staleClaimThreshold,
+    );
+
+    final claimedFutureCallIds = (await FutureCallClaimEntry.db.find(
+      session,
+    )).map((claim) => claim.futureCallId).nonNulls.toSet();
+
+    Expression dueAndUnclaimed(FutureCallEntryTable t) =>
+        claimedFutureCallIds.isEmpty
+        ? t.time <= now
+        : (t.time <= now) & t.id.notInSet(claimedFutureCallIds);
+
+    final unregistered = await FutureCallEntry.db.find(
+      session,
+      where: (t) => dueAndUnclaimed(t) & t.name.notInSet(registeredNames),
+    );
+    for (final entry in unregistered) {
+      _logSession.log(
+        'Attempted to run a FutureCall that was not registered. This is likely due '
+        'to changing a FutureCall method after it was scheduled, leading to an '
+        'entry that no longer has a matching method. Entry: $entry',
+        level: LogLevel.error,
       );
-    });
+    }
 
-    _scheduler.addTaskCallbacks(callbacks.nonNulls.toList());
+    final candidates = await FutureCallEntry.db.find(
+      session,
+      where: (t) => dueAndUnclaimed(t) & t.name.inSet(registeredNames),
+      orderBy: (t) => t.time,
+      limit: limit,
+    );
+    if (candidates.isEmpty) return;
+
+    final claims = await _insertClaims(candidates);
+    final claimIdByFutureCallId = {
+      for (final claim in claims) claim.futureCallId!: claim.id!,
+    };
+
+    final claimedEntries = await _rereadRetryableEntries(
+      [
+        for (final entry in candidates)
+          if (claimIdByFutureCallId.containsKey(entry.id)) entry,
+      ],
+      claimIdByFutureCallId: claimIdByFutureCallId,
+    );
+
+    final callbacks = <TaskCallback>[];
+    for (final entry in claimedEntries) {
+      final claimId = claimIdByFutureCallId[entry.id]!;
+      _holdClaim(claimId: claimId, futureCallId: entry.id!);
+      final futureCall = _futureCalls[entry.name]!;
+      callbacks.add(
+        () => _runFutureCall(
+          futureCallEntry: entry,
+          claimId: claimId,
+          futureCall: futureCall,
+        ),
+      );
+    }
+
+    await _scheduler.addTaskCallbacks(callbacks);
   }
 
-  /// Collection of active claim heartbeat timers used for testing purposes.
-  @visibleForTesting
-  List<Timer> get heartbeatTimers => _heartbeatTimers;
+  /// Inserts a claim for each of [entries] in one statement and returns the
+  /// claims that were inserted. Entries another instance claimed in the
+  /// meantime are skipped.
+  Future<List<FutureCallClaimEntry>> _insertClaims(
+    List<FutureCallEntry> entries,
+  ) async {
+    final heartbeat = DateTime.now().toUtc();
+    final claims = [
+      for (final entry in entries)
+        FutureCallClaimEntry(
+          futureCallId: entry.id,
+          lastHeartbeatTime: heartbeat,
+        ),
+    ];
 
-  void _cancelHeartbeatTimer(Timer timer) {
-    _heartbeatTimers.remove(timer..cancel());
-  }
-
-  /// Updates heartbeat for a future call claim to keep it alive.
-  /// Heartbeat is only updated if the claim is held by the
-  /// running process.
-  Future<void> _updateHeartbeat({
-    required int claimId,
-    required Timer timer,
-  }) async {
     try {
-      final rows = await FutureCallClaimEntry.db.updateWhere(
+      return await FutureCallClaimEntry.db.insert(
         _internalSession,
-        where: (t) => t.id.equals(claimId),
+        claims,
+        ignoreConflicts: true,
+      );
+    } on DatabaseForeignKeyViolationException {
+      // An entry was deleted after it was read, because it has already been
+      // executed or because it was cancelled. That fails the whole batch, so
+      // claim one by one and skip the deleted entries.
+      final inserted = <FutureCallClaimEntry>[];
+      for (final claim in claims) {
+        try {
+          inserted.addAll(
+            await FutureCallClaimEntry.db.insert(
+              _internalSession,
+              [claim],
+              ignoreConflicts: true,
+            ),
+          );
+        } on DatabaseForeignKeyViolationException {
+          continue;
+        }
+      }
+      return inserted;
+    }
+  }
+
+  /// Returns the claimed [entries] with every entry that has a retry policy
+  /// read again, and releases the claims of those that are no longer due.
+  ///
+  /// A retry moves an entry to a later time, counts the failed attempt and
+  /// releases the entry's claim. If another instance did that between reading
+  /// the [entries] and claiming them, the claim was inserted for an entry
+  /// that is not due anymore, and the copy that was read holds an outdated
+  /// attempt count. The claim insert waits for the retry's transaction, so
+  /// the entries read here are current.
+  ///
+  /// Entries without a retry policy are never retried, so they are returned
+  /// as they are, and no query is made when none of the [entries] has one.
+  Future<List<FutureCallEntry>> _rereadRetryableEntries(
+    List<FutureCallEntry> entries, {
+    required Map<int, int> claimIdByFutureCallId,
+  }) async {
+    final retryableIds = {
+      for (final entry in entries)
+        if (entry.serializedRetryPolicy != null) entry.id!,
+    };
+    if (retryableIds.isEmpty) return entries;
+
+    final now = DateTime.now().toUtc();
+    final dueRetryableEntries = {
+      for (final entry in await FutureCallEntry.db.find(
+        _internalSession,
+        where: (t) => t.id.inSet(retryableIds) & (t.time <= now),
+      ))
+        entry.id!: entry,
+    };
+
+    final notDueClaimIds = {
+      for (final id in retryableIds)
+        if (!dueRetryableEntries.containsKey(id)) claimIdByFutureCallId[id]!,
+    };
+    if (notDueClaimIds.isNotEmpty) {
+      await FutureCallClaimEntry.db.deleteWhere(
+        _internalSession,
+        where: (t) => t.id.inSet(notDueClaimIds),
+      );
+    }
+
+    return [
+      for (final entry in entries)
+        if (entry.serializedRetryPolicy == null)
+          entry
+        else
+          ?dueRetryableEntries[entry.id],
+    ];
+  }
+
+  /// The ids of the claims this instance holds, for testing purposes.
+  @visibleForTesting
+  Set<int> get heldClaimIds => _heldClaims.keys.toSet();
+
+  void _holdClaim({required int claimId, required int futureCallId}) {
+    _heldClaims[claimId] = futureCallId;
+    _heartbeatTimer ??= Timer.periodic(
+      _heartbeatInterval,
+      (_) => _updateHeartbeats(),
+    );
+  }
+
+  void _releaseClaim(int claimId) {
+    _heldClaims.remove(claimId);
+    if (_heldClaims.isEmpty) {
+      _heartbeatTimer?.cancel();
+      _heartbeatTimer = null;
+    }
+  }
+
+  /// Updates the heartbeat of every claim this instance holds in one
+  /// statement.
+  ///
+  /// A claim that is no longer in the database was taken over by another
+  /// instance after this one missed its heartbeats. It is released, so this
+  /// instance stops keeping it alive.
+  Future<void> _updateHeartbeats() async {
+    if (_isUpdatingHeartbeats || _heldClaims.isEmpty) return;
+    _isUpdatingHeartbeats = true;
+
+    final claimIds = _heldClaims.keys.toSet();
+    try {
+      final updated = await FutureCallClaimEntry.db.updateWhere(
+        _internalSession,
+        where: (t) => t.id.inSet(claimIds),
         columnValues: (t) => [t.lastHeartbeatTime(DateTime.now().toUtc())],
       );
 
-      if (rows.isEmpty) {
-        _cancelHeartbeatTimer(timer);
+      final updatedIds = updated.map((claim) => claim.id).toSet();
+      for (final claimId in claimIds.difference(updatedIds)) {
+        // A call that finished or was rescheduled for a retry meanwhile has
+        // already been released.
+        if (!_heldClaims.containsKey(claimId)) continue;
+
+        log.warning(
+          'Lost the claim of future call ${_heldClaims[claimId]} to another '
+          'instance; it may run twice.',
+        );
+        _releaseClaim(claimId);
       }
     } catch (error, stackTrace) {
       _diagnosticsService.submitFrameworkException(error, stackTrace);
+    } finally {
+      _isUpdatingHeartbeats = false;
     }
   }
 
@@ -296,110 +506,27 @@ class FutureCallManager {
     );
   }
 
-  /// Attempts to claim the execution for a [FutureCallEntry].
-  /// Any stale claim for the [FutureCallEntry] is deleted to allow
-  /// re-claiming.
-  ///
-  /// Returns a [Future] that:
-  /// - resolves to a heartbeat timer if a claim was successfully inserted
-  /// - resolves to null otherwise
-  Future<Timer?> _claimFutureCallAndStartHeartbeatTimer(
-    FutureCallEntry futureCallEntry,
-  ) async {
-    try {
-      final entries = await _internalSession.db.transaction(
-        (transaction) async {
-          // Delete any existing stale claim to allow re-claiming.
-          // This will throw and return eagerly if a concurrent deletion
-          // is attempted allowing the instance with the first transaction
-          // to correctly claim the future call.
-          await FutureCallClaimEntry.db.deleteWhere(
-            _internalSession,
-            transaction: transaction,
-            where: (t) =>
-                t.futureCallId.equals(futureCallEntry.id) &
-                (t.lastHeartbeatTime < _staleClaimThreshold),
-          );
-
-          // A retry moves the entry to a later time and releases its claim,
-          // so a copy of the entry scanned earlier and still queued could
-          // otherwise claim it and run it early, with outdated data. Only
-          // claim the entry if it is still due and has not failed since it
-          // was scanned.
-          //
-          // The entry is locked so that a retry saved at the same time either
-          // waits for this claim, or makes it fail with a serialization
-          // failure, instead of being missed by this check.
-          final scannedEntry = await FutureCallEntry.db.findFirstRow(
-            _internalSession,
-            where: (t) =>
-                t.id.equals(futureCallEntry.id) &
-                (t.time <= DateTime.now().toUtc()) &
-                t.failedAttempts.equals(futureCallEntry.failedAttempts),
-            lockMode: LockMode.forShare,
-            transaction: transaction,
-          );
-          if (scannedEntry == null) return <FutureCallClaimEntry>[];
-
-          final claim = FutureCallClaimEntry(
-            futureCallId: futureCallEntry.id,
-            lastHeartbeatTime: DateTime.now().toUtc(),
-          );
-
-          return await FutureCallClaimEntry.db.insert(
-            _internalSession,
-            [claim],
-            ignoreConflicts: true,
-            transaction: transaction,
-          );
-        },
-        settings: const TransactionSettings(
-          // Prevents concurrent transactions with delete and insert queries on the same entry
-          isolationLevel: IsolationLevel.repeatableRead,
-        ),
-      );
-
-      final claimId = entries.firstOrNull?.id;
-      if (claimId != null) {
-        final timer = Timer.periodic(
-          _heartbeatInterval,
-          (timer) => _updateHeartbeat(claimId: claimId, timer: timer),
-        );
-        _heartbeatTimers.add(timer);
-        return timer;
-      }
-    } catch (error, stackTrace) {
-      if (error is DatabaseQueryException &&
-          error.code == PgErrorCode.serializationFailure) {
-        return null;
-      }
-      // The future call was deleted after it was scanned, either because
-      // it has already been executed or because it was cancelled.
-      if (error is DatabaseForeignKeyViolationException) {
-        return null;
-      }
-      _diagnosticsService.submitFrameworkException(error, stackTrace);
-    }
-    return null;
-  }
-
   /// Runs a [FutureCallEntry] and completes when the future call is completed.
+  ///
+  /// The call has already been claimed with [claimId] by
+  /// [_claimAndDispatchDueEntries].
   Future<void> _runFutureCall({
     required FutureCallEntry futureCallEntry,
+    required int claimId,
     required InvokableFutureCall<SerializableModel> futureCall,
   }) async {
-    final heartbeatTimer = await _claimFutureCallAndStartHeartbeatTimer(
-      futureCallEntry,
-    );
-
-    // Claim already exists. The instance with the
-    // claim will run the call and clean up after running.
-    if (heartbeatTimer == null) return;
-
     // Retries of a recurring call must not schedule another occurrence. The
     // first run already did.
     if (futureCallEntry.failedAttempts == 0) {
-      await _scheduleNextRecurringCallIfNeeded(futureCallEntry);
+      try {
+        await _scheduleNextRecurringCallIfNeeded(futureCallEntry);
+      } catch (error, stackTrace) {
+        // Keep the entry and stop the heartbeat: the claim goes stale and the
+        // call, including its rescheduling, is run again.
+        _releaseClaim(claimId);
+        _diagnosticsService.submitFrameworkException(error, stackTrace);
+        return;
+      }
     }
 
     final futureCallSession = _sessionBuilder(
@@ -428,6 +555,7 @@ class FutureCallManager {
 
       keepEntry = await _retryIfNeeded(
         futureCallEntry: futureCallEntry,
+        claimId: claimId,
         futureCall: futureCall,
         futureCallSession: futureCallSession,
         error: error,
@@ -436,7 +564,7 @@ class FutureCallManager {
 
       await futureCallSession.close(error: error, stackTrace: stackTrace);
     } finally {
-      _cancelHeartbeatTimer(heartbeatTimer);
+      _releaseClaim(claimId);
       if (!keepEntry) {
         await FutureCallEntry.db.deleteWhere(
           _internalSession,
@@ -455,6 +583,7 @@ class FutureCallManager {
   /// retried and its entry can be deleted.
   Future<bool> _retryIfNeeded({
     required FutureCallEntry futureCallEntry,
+    required int claimId,
     required FutureCall futureCall,
     required Session futureCallSession,
     required Object error,
@@ -478,6 +607,7 @@ class FutureCallManager {
 
     return _saveRetry(
       futureCallEntry: futureCallEntry,
+      claimId: claimId,
       futureCallSession: futureCallSession,
       retry: retry,
     );
@@ -538,18 +668,25 @@ class FutureCallManager {
     }
   }
 
-  /// Saves [retry] for [futureCallEntry] and releases the entry's claim.
+  /// Saves [retry] for [futureCallEntry] and releases the entry's claim
+  /// [claimId].
   ///
   /// Returns `true` when the entry must be kept, which is also the case when
   /// saving fails: the claim then goes stale and the same attempt runs again
   /// later. Returns `false` when the entry was cancelled while the call ran.
   Future<bool> _saveRetry({
     required FutureCallEntry futureCallEntry,
+    required int claimId,
     required Session futureCallSession,
     required _Retry retry,
   }) async {
     final nextTime = clock.now().toUtc().add(retry.delay);
     final retryAttempt = futureCallEntry.failedAttempts + 1;
+
+    // Stop keeping the claim alive before it is deleted below, so that a
+    // heartbeat does not take the deleted claim for one another instance
+    // took over.
+    _releaseClaim(claimId);
 
     try {
       final retried = await _rescheduleAndReleaseClaim(

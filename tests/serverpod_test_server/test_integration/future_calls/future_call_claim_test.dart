@@ -395,7 +395,7 @@ void main() {
           'then heartbeat timer is cancelled after future call is executed',
           () async {
             // ignore: invalid_use_of_visible_for_testing_member
-            expect(futureCallManager.heartbeatTimers, hasLength(1));
+            expect(futureCallManager.heldClaimIds, hasLength(1));
 
             testCall.completer.complete();
             await testCall.completer.future;
@@ -403,7 +403,7 @@ void main() {
             // The heartbeat timer is cancelled after the invocation returns.
             await waitUntil(
               // ignore: invalid_use_of_visible_for_testing_member
-              () => futureCallManager.heartbeatTimers.isEmpty,
+              () => futureCallManager.heldClaimIds.isEmpty,
               description: 'the heartbeat timer to be cancelled',
             );
           },
@@ -501,7 +501,7 @@ void main() {
             // and for activeFutureCallManager to acquire the claim.
             await waitUntil(
               // ignore: invalid_use_of_visible_for_testing_member
-              () => activeFutureCallManager.heartbeatTimers.length == 1,
+              () => activeFutureCallManager.heldClaimIds.length == 1,
               description: 'the active instance to reclaim the future call',
             );
 
@@ -516,7 +516,7 @@ void main() {
             // started first and scans more frequently.
             await waitUntil(
               // ignore: invalid_use_of_visible_for_testing_member
-              () => degradedFutureCallManager.heartbeatTimers.isNotEmpty,
+              () => degradedFutureCallManager.heldClaimIds.isNotEmpty,
               description: 'the degraded instance to claim the future call',
             );
 
@@ -524,7 +524,7 @@ void main() {
             // to detect claim loss.
             await waitUntil(
               // ignore: invalid_use_of_visible_for_testing_member
-              () => degradedFutureCallManager.heartbeatTimers.isEmpty,
+              () => degradedFutureCallManager.heldClaimIds.isEmpty,
               description:
                   'the degraded instance to abort its heartbeat update',
             );
