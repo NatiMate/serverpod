@@ -12,13 +12,22 @@ const double _microNormalizer = 1000 * 1000;
 
 /// Per-session dispatcher for the typed [SessionLog] chain.
 ///
-/// Each call enqueues through [SessionLog], which serialises writes in
-/// invocation order. Long-lived streams with
-/// `logStreamingSessionsContinuously: false` buffer entries in memory
+/// Each call enqueues through this session's own [SessionLog], which
+/// serialises the session's writes in invocation order. Long-lived streams
+/// with `logStreamingSessionsContinuously: false` buffer entries in memory
 /// and flush through the same chain at finalize.
 @internal
 class SessionLogManager {
   final Session _session;
+
+  /// This session's own chain over the shared [sessionLogWriter].
+  ///
+  /// Not the global [sessionLog]: [finalizeLog] awaits the chain's tail, and
+  /// every session close (so every endpoint response) awaits [finalizeLog].
+  /// On one global chain a single session that logs a lot made every other
+  /// session wait for all of its writes, which stalled the whole server.
+  /// Writers order events per session id, so a chain per session keeps the
+  /// order that matters.
   final SessionLog _log;
   final protocol.LogSettings Function(Session) _settingsForSession;
   final bool _disableSlowSessionLogging;
@@ -54,7 +63,7 @@ class SessionLogManager {
     required String serverId,
     bool disableSlowSessionLogging = false,
   }) : _session = session,
-       _log = sessionLog,
+       _log = SessionLog(sessionLogWriter),
        _settingsForSession = settingsForSession,
        _serverId = serverId,
        _disableSlowSessionLogging = disableSlowSessionLogging,
