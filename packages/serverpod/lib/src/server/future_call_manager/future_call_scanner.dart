@@ -1,21 +1,23 @@
 import 'dart:async';
 
-import 'package:serverpod/protocol.dart';
-import 'package:serverpod/serverpod.dart';
 import 'package:serverpod_shared/log.dart';
 
 import 'future_call_diagnostics_service.dart';
 
-/// Callback used to dispatch entries from the scanner.
-typedef DispatchEntries = void Function(List<FutureCallEntry> entries);
+/// Callback that claims the due future calls and dispatches the claimed ones
+/// for execution.
+typedef ClaimAndDispatchDueEntries = Future<void> Function();
 
 /// A function that determines whether the scanner should skip the scan.
 /// If true, the scanner will not scan the database.
 typedef ShouldSkipScan = bool Function();
 
-/// Scans the database for overdue future calls and dispatches them.
+/// Periodically triggers claiming and dispatching of overdue future calls.
+///
+/// The scanner only owns the timing: it skips a scan while the previous one is
+/// still running or while no call can be started, and reports database
+/// errors. Which calls are claimed is decided by the future call manager.
 class FutureCallScanner {
-  final Session _internalSession;
   final FutureCallDiagnosticsService _diagnosticReporting;
 
   Timer? _timer;
@@ -23,15 +25,13 @@ class FutureCallScanner {
   final Duration _scanInterval;
 
   final ShouldSkipScan _shouldSkipScan;
-  final DispatchEntries _dispatchEntries;
+  final ClaimAndDispatchDueEntries _claimAndDispatchDueEntries;
 
   bool _isStopping = false;
 
   var _scanCompleter = Completer<void>()..complete();
 
   /// Creates a new [FutureCallScanner].
-  ///
-  /// The [internalSession] is used to access the database.
   ///
   /// The [scanInterval] is the interval at which the scanner will scan the
   /// database for overdue future calls.
@@ -40,24 +40,22 @@ class FutureCallScanner {
   /// should skip the scan. If it returns true, the scanner will not scan the
   /// database.
   ///
-  /// The [dispatchEntries] is a callback that is called with the list of
-  /// overdue future calls that were found in the database.
+  /// The [claimAndDispatchDueEntries] is a callback that claims the overdue
+  /// future calls in the database and dispatches the claimed ones.
   ///
   /// The [diagnosticsService] is used to report any errors that occur during
   /// the scan.
   FutureCallScanner({
-    required Session internalSession,
     required Duration scanInterval,
     required ShouldSkipScan shouldSkipScan,
-    required DispatchEntries dispatchEntries,
+    required ClaimAndDispatchDueEntries claimAndDispatchDueEntries,
     required FutureCallDiagnosticsService diagnosticsService,
-  }) : _internalSession = internalSession,
-       _scanInterval = scanInterval,
+  }) : _scanInterval = scanInterval,
        _shouldSkipScan = shouldSkipScan,
-       _dispatchEntries = dispatchEntries,
+       _claimAndDispatchDueEntries = claimAndDispatchDueEntries,
        _diagnosticReporting = diagnosticsService;
 
-  /// Scans the database for overdue future calls and queues them for execution.
+  /// Claims overdue future calls and queues them for execution.
   Future<void> scanFutureCallEntries() async {
     if (_isStopping || !_scanCompleter.isCompleted || _shouldSkipScan()) {
       return;
@@ -66,16 +64,7 @@ class FutureCallScanner {
     _scanCompleter = Completer<void>();
 
     try {
-      final now = DateTime.now().toUtc();
-
-      final entries = await FutureCallEntry.db.find(
-        _internalSession,
-        where: (row) => row.time <= now,
-      );
-
-      entries.sort((a, b) => a.time.compareTo(b.time));
-
-      _dispatchEntries(entries);
+      await _claimAndDispatchDueEntries();
     } catch (error, stackTrace) {
       // Most likely we lost connection to the database
       var message =
