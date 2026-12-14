@@ -2709,7 +2709,7 @@ class SerializableModelLibraryGenerator {
                   ..symbol = field.type.columnType
                   ..url = _databaseRuntimeUrl
                   ..types.addAll(
-                    field.type.isEnumType ||
+                    field.type.isColumnEnum ||
                             field.type.isColumnSerializable ||
                             field.type.isColumnStructured
                         ? [
@@ -3065,7 +3065,7 @@ class SerializableModelLibraryGenerator {
           if (!(field.name == 'id' && classDefinition.isTableOwner(serverCode)))
             refer(_createDatabaseFieldName(field))
                 .assign(
-                  field.type.isEnumType
+                  field.type.isColumnEnum
                       ? _buildModelTableEnumFieldTypeReference(field)
                       : _buildModelTableGeneralFieldExpression(
                           field,
@@ -3081,7 +3081,7 @@ class SerializableModelLibraryGenerator {
     SerializableModelFieldDefinition field,
     ClassDefinition classDefinition,
   ) {
-    assert(!field.type.isEnumType);
+    assert(!field.type.isColumnEnum);
 
     var constructorArgs = <Expression>[
       literalString(field.columnName),
@@ -3115,11 +3115,11 @@ class SerializableModelLibraryGenerator {
   Expression _buildModelTableEnumFieldTypeReference(
     SerializableModelFieldDefinition field,
   ) {
-    assert(field.type.isEnumType);
+    assert(field.type.isColumnEnum);
     var enumType = refer('EnumSerialization', _databaseRuntimeUrl);
     Expression serializedAs;
 
-    switch (field.type.enumDefinition?.serialized) {
+    switch (field.type.persistedEnumSerialization) {
       case null:
       case EnumSerialization.byIndex:
         serializedAs = enumType.property('byIndex');
