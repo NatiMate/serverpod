@@ -96,6 +96,13 @@ class TypeDefinition {
   /// Only populated for Vector types.
   final d.int? vectorDimension;
 
+  /// How an extra class that is a Dart enum is stored in the database.
+  ///
+  /// Set from the `extraEnums` list in `generator.yaml` for entries of
+  /// `extraClasses`. Such a type keeps the extra-class (de)serialization, but
+  /// its column is an enum column instead of a json column.
+  final EnumSerialization? extraEnumSerialization;
+
   /// If set, the data type of the database JSON column this type definition should use for serialization.
   SerializationDataType? serializationDataType;
 
@@ -164,6 +171,7 @@ class TypeDefinition {
     this.classDefinition,
     this.recordFieldName,
     this.vectorDimension,
+    this.extraEnumSerialization,
   });
 
   static const recordTypeClassName = '_Record';
@@ -214,6 +222,14 @@ class TypeDefinition {
       url == 'serverpod' || (url?.startsWith(_moduleRef) ?? false);
 
   bool get isEnumType => enumDefinition != null;
+
+  /// How this type is stored in an enum column, for model enums and for
+  /// extra classes marked in `extraEnums`. `null` if it is not stored as an
+  /// enum.
+  EnumSerialization? get persistedEnumSerialization =>
+      enumDefinition?.serialized ?? extraEnumSerialization;
+
+  bool get isColumnEnum => columnType == 'ColumnEnum';
 
   bool get isColumnSerializable => columnType == 'ColumnSerializable';
 
@@ -293,6 +309,7 @@ class TypeDefinition {
     classDefinition: classDefinition,
     recordFieldName: recordFieldName,
     vectorDimension: vectorDimension,
+    extraEnumSerialization: extraEnumSerialization,
   );
 
   /// Get this [TypeDefinition], but non nullable.
@@ -309,6 +326,25 @@ class TypeDefinition {
     classDefinition: classDefinition,
     recordFieldName: recordFieldName,
     vectorDimension: vectorDimension,
+    extraEnumSerialization: extraEnumSerialization,
+  );
+
+  /// Get this extra class as one listed in `extraEnums`: a Dart enum that is
+  /// stored by name in a text column.
+  TypeDefinition get asExtraEnum => TypeDefinition(
+    className: className,
+    url: url,
+    nullable: nullable,
+    customClass: customClass,
+    dartType: dartType,
+    generics: generics,
+    serializationDataType: serializationDataType,
+    enumDefinition: enumDefinition,
+    projectModelDefinition: projectModelDefinition,
+    classDefinition: classDefinition,
+    recordFieldName: recordFieldName,
+    vectorDimension: vectorDimension,
+    extraEnumSerialization: EnumSerialization.byName,
   );
 
   /// Returns this [TypeDefinition] as a named record field
@@ -325,6 +361,7 @@ class TypeDefinition {
     classDefinition: classDefinition,
     recordFieldName: recordFieldName,
     vectorDimension: vectorDimension,
+    extraEnumSerialization: extraEnumSerialization,
   );
 
   static String getRef(SerializableModelDefinition model) {
@@ -547,8 +584,8 @@ class TypeDefinition {
 
   /// Get the pgsql type that represents this [TypeDefinition] in the database.
   String get databaseType {
-    var enumSerialization = enumDefinition?.serialized;
-    if (enumSerialization != null && isEnumType) {
+    var enumSerialization = persistedEnumSerialization;
+    if (enumSerialization != null) {
       switch (enumSerialization) {
         case EnumSerialization.byName:
           return 'text';
@@ -588,7 +625,7 @@ class TypeDefinition {
 
   /// Get the [Column] extending class name representing this [TypeDefinition].
   String get columnType {
-    if (isEnumType) return 'ColumnEnum';
+    if (isEnumType || extraEnumSerialization != null) return 'ColumnEnum';
     if (className == 'int') return 'ColumnInt';
     if (className == 'double') return 'ColumnDouble';
     if (className == 'bool') return 'ColumnBool';
@@ -920,6 +957,7 @@ class TypeDefinition {
           : sharedModelDefinition?.type.moduleAlias ?? url,
       recordFieldName: recordFieldName,
       vectorDimension: vectorDimension,
+      extraEnumSerialization: extraEnumSerialization,
     );
   }
 

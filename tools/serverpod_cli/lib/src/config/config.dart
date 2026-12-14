@@ -520,6 +520,43 @@ class GeneratorConfig implements ModelLoadConfig {
       }
     }
 
+    // Load extraEnums (NatiMate fork): entries of extraClasses that are Dart
+    // enums. They keep the extra-class (de)serialization, but are stored by
+    // name in a text column instead of a json column.
+    var configExtraEnums = generatorConfig['extraEnums'];
+    if (configExtraEnums != null) {
+      if (configExtraEnums is! List) {
+        throw SourceSpanFormatException(
+          'Failed to load \'extraEnums\' config',
+          configExtraEnums is YamlNode ? configExtraEnums.span : null,
+        );
+      }
+      for (var i = 0; i < configExtraEnums.length; i++) {
+        var entry = configExtraEnums[i];
+        var entrySpan = configExtraEnums is YamlList
+            ? configExtraEnums.nodes[i].span
+            : null;
+        if (entry is! String) {
+          throw SourceSpanFormatException(
+            'Failed to load \'extraEnums\' config',
+            entrySpan,
+          );
+        }
+        var enumType = parseType(entry, extraClasses: null);
+        var index = extraClasses.indexWhere(
+          (c) => c.className == enumType.className && c.url == enumType.url,
+        );
+        if (index == -1) {
+          throw SourceSpanFormatException(
+            '\'extraEnums\' entry "$entry" must also be listed in '
+            '\'extraClasses\'.',
+            entrySpan,
+          );
+        }
+        extraClasses[index] = extraClasses[index].asExtraEnum;
+      }
+    }
+
     var enabledExperimentalFeatures = [
       ..._enabledExperimentalFeatures(file, generatorConfig),
       ...CommandLineExperimentalFeatures.instance.features,
